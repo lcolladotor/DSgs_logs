@@ -1,17 +1,14 @@
-## Read more about GitHub actions the features of this GitHub Actions workflow
+## This GitHub Actions workflow builds this bookdown website using the
+## Bioconductor docker image and deploys it to the gh-pages branch. It runs
+## every week to update the website with the latest logs from Google Sheets.
+##
+## It is adapted from the workflow made by biocthis::use_bioc_github_action()
+## (biocthis version 1.25.24). Read more about the features of that workflow
 ## at https://lcolladotor.github.io/biocthis/articles/biocthis.html#use_bioc_github_action
-##
-## For more details, check the biocthis developer notes vignette at
-## https://lcolladotor.github.io/biocthis/articles/biocthis_dev_notes.html
-##
-## You can add this workflow to other packages using:
-## > biocthis::use_bioc_github_action()
-## or
-## > usethis::use_github_action("check-bioc", "https://bit.ly/biocthis_gha", "check-bioc.yml")
-## without having to install biocthis.
+## and check the biocthis NEWS for updates to it that might also apply here.
 ##
 ## Using GitHub Actions exposes you to many details about how R packages are
-## compiled and installed in several operating system.s
+## compiled and installed in several operating systems.
 ### If you need help, please follow the steps listed at
 ## https://github.com/r-lib/actions#where-to-find-help
 ##
@@ -19,171 +16,167 @@
 ## with the information that will make it easier for others to help you.
 ## Thank you!
 
-
-
 ## Acronyms:
 ## * GHA: GitHub Action
 ## * OS: operating system
 
-## Specify which branches you want this GHA to run on.
-## Bioconductor uses branches such as master (bioc-devel) and RELEASE_* like
-## RELEASE_3_10. For more details check
-## http://bioconductor.org/developers/how-to/git/
 on:
   push:
     branches:
       - master
-      - 'RELEASE_*'
   pull_request:
     branches:
       - master
-      - 'RELEASE_*'
+  ## Update the website every Wednesday with the latest logs
   schedule:
     - cron: "0 8 * * 3"   # https://pubs.opengroup.org/onlinepubs/9699919799/utilities/crontab.html#tag_20_25_07
+  ## Lets you run this workflow manually from the "Actions" tab of the GitHub
+  ## repository with the "Run workflow" button.
+  workflow_dispatch:
 
 name: R-CMD-check-bioc
 
-## These environment variables control whether to run GHA code later on that is
-## specific to testthat, covr, and pkgdown.
-##
+## Give this workflow read-only access to the repository by default, as the
+## r-lib/actions example workflows do. The build-book job below asks for write
+## access, which it needs to deploy the website to the gh-pages branch.
+permissions:
+  contents: read
+
+## Cancel the runs of this workflow that are still in progress for the same
+## branch or pull request when you push new commits, since their results would
+## be outdated. This saves time and GitHub Actions minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 ## If you need to clear the cache of packages, update the number inside
 ## cache-version as discussed at https://github.com/r-lib/actions/issues/86.
 ## Note that you can always run a GHA test without the cache by using the word
 ## "/nocache" in the commit message.
 env:
   cache-version: 'cache-v1'
+  bioc_version: 'bioc-release'
+  ## Valid options are:
+  ##    "bioc-release"
+  ##    "bioc-devel"
+  ##    or a specific number like "3.20"
+  ## With "bioc-release" you do not need to edit this file after a new
+  ## Bioconductor release: the versions are detected on every run.
+  deploy_branch: 'master'
+  ## The website is only deployed from pushes, weekly runs, and manual runs on
+  ## this branch, not from pull requests.
 
 jobs:
-  ## This first job uses the GitHub repository branch name to infer what
-  ## version of Bioconductor we will be working on.
-  define-docker-info:
+  bioc-config:
     runs-on: ubuntu-latest
     outputs:
-      imagename: ${{ steps.findinfo.outputs.imagename }}
-      biocversion: ${{ steps.findinfo.outputs.biocversion }}
+      matrix: ${{ steps.set-bioc-matrix.outputs.matrix }}
     steps:
-      - id: findinfo
+      ## Adapted from
+      ## https://runs-on.com/github-actions/the-matrix-strategy/#dynamic-matrix-generation
+      - id: set-bioc-matrix
         run: |
-          ## Find what Bioconductor RELEASE branch we are working on
-          ## otherwise, assume we are working on bioc-devel.
-          if echo "$GITHUB_REF" | grep -q "RELEASE_"; then
-              biocversion="$(basename -- $GITHUB_REF | tr '[:upper:]' '[:lower:]')"
-          else
-              biocversion="devel"
-          fi
-          ## Define the image name and print the information
-          imagename="bioconductor/bioconductor_docker:${biocversion}"
-          echo $imagename
-          echo $biocversion
+         bioc=$(curl -L https://bioconductor.org/config.yaml)
+         if [[ "$bioc_version" == "bioc-release" ]]; then
+           echo "Finding the latest BioC release version and the corresponding R version"
+           biocversion=$(echo "$bioc" | grep "^release_version: " | grep -Eo "[0-9]{1}\.[0-9]{2}")
+           rversion=$(echo "$bioc" | grep "^r_version_associated_with_release: " | grep -Eo "[0-9]{1}\.[0-9]{1}")
+           biocmajor=$(echo "$biocversion" | cut -c 1-1)
+           biocminor=$(echo "$biocversion" | cut -c 3-4)
+           bioccont=$(echo "bioconductor/bioconductor_docker:RELEASE_${biocmajor}_${biocminor}")
+         elif [[ "$bioc_version" == "bioc-devel" ]]; then
+           echo "Finding the latest BioC devel version and the corresponding R version"
+           biocversion=$(echo "$bioc" | grep "^devel_version: " | grep -Eo "[0-9]{1}\.[0-9]{2}")
+           rversion_release=$(echo "$bioc" | grep "^r_version_associated_with_release: " | grep -Eo "[0-9]{1}\.[0-9]{1}")
+           rversion_devel=$(echo "$bioc" | grep "^r_version_associated_with_devel: " | grep -Eo "[0-9]{1}\.[0-9]{1}")
+           if [[ "$rversion_release" == "$rversion_devel" ]]; then
+             rversion=$(echo "$rversion_devel")
+           else
+             rversion="devel"
+           fi
+           bioccont="bioconductor/bioconductor_docker:devel"
+         else
+           echo "Finding the the R version for bioc version ${bioc_version}"
+           biocversion=$(echo "$bioc_version")
+           rversion=$(echo "$bioc" | sed -En "/r_ver_for_bioc_ver/,/release_dates/p" | grep "$bioc_version\":" | grep -Eo ": \"[0-9]{1}\.[0-9]{1}" | grep -Eo "[0-9]{1}\.[0-9]{1}")
+           biocmajor=$(echo "$biocversion" | cut -c 1-1)
+           biocminor=$(echo "$biocversion" | cut -c 3-4)
+           bioccont=$(echo "bioconductor/bioconductor_docker:RELEASE_${biocmajor}_${biocminor}")
+         fi
+         echo "Found these settings:"
+         echo "Bioconductor version: $biocversion, R version: $rversion, Bioconductor docker name: $bioccont"
+         if [[ -z "$biocversion" || -z "$rversion" ]]; then
+           echo "::error::Could not find the Bioconductor and R versions for bioc_version: '${bioc_version}'."
+           exit 1
+         fi
+         echo "matrix={ \"config\": [{\"os\" : \"ubuntu-latest\", \"r\" : \"${rversion}\", \"bioc\" : \"${biocversion}\", \"cont\" : \"${bioccont}\"}] }" >> "$GITHUB_OUTPUT"
 
-          ## Save the information for the next job
-          echo "::set-output name=imagename::${imagename}"
-          echo "::set-output name=biocversion::${biocversion}"
-
-  R-CMD-check-bioc:
-    ## This job then checks the R package using the Bioconductor docker that
-    ## was defined by the previous job. This job will determine what version of
-    ## R to use for the macOS and Windows builds on the next job.
-    runs-on: ubuntu-latest
-    needs: define-docker-info
-
-    ## Name shown on the GHA log
-    name: ubuntu-latest (r-biocdocker bioc-${{ needs.define-docker-info.outputs.biocversion }})
-
-    ## Information used by the next job that will run on macOS and Windows
-    outputs:
-      rversion: ${{ steps.findrversion.outputs.rversion }}
-      biocversionnum: ${{ steps.findrversion.outputs.biocversionnum }}
-
-    ## Environment variables unique to this job.
+  build-book:
+    needs: bioc-config
+    strategy:
+      fail-fast: false
+      matrix: ${{fromJson(needs.bioc-config.outputs.matrix)}}
+    runs-on: ${{ matrix.config.os }}
+    name: ${{ matrix.config.os }} (${{ matrix.config.r }})
+    container: ${{ matrix.config.cont }}
+    ## Needed for deploying the website to the gh-pages branch
+    permissions:
+      contents: write
     env:
       R_REMOTES_NO_ERRORS_FROM_WARNINGS: true
-      TZ: UTC
       NOT_CRAN: true
+      TZ: UTC
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
 
-    ## The docker container to use. Note that we link a directory on the GHA
-    ## runner to a docker directory, such that we can then cache the linked
-    ## directory. This directory will contain the R packages used.
-    container:
-      image: ${{ needs.define-docker-info.outputs.imagename }}
-      volumes:
-        - /home/runner/work/_temp/Library:/usr/local/lib/R/host-site-library
-
     steps:
-      - name: Install latest git
-        run: |
-          ## git version provided
-          git --version
-          ## to be able to install software properties
-          sudo apt-get update -y
-          ## to be able to use add-apt-repository
-          sudo apt-get install software-properties-common -y
-          ## to use stable releases of git that are already in a PPA at
-          ## https://launchpad.net/~git-core/+archive/ubuntu/candidate
-          sudo add-apt-repository ppa:git-core/candidate -y
-          ## Update
-          sudo apt-get update -y
-          ## Upgrade git and other tools
-          sudo apt-get upgrade -y
-          ## latest git version
-          git --version
-        shell: bash {0}
-      ## Related to https://github.com/rocker-org/rocker-versioned2/issues/52
 
-      ## Most of these steps are the same as the ones in
-      ## https://github.com/r-lib/actions/blob/master/examples/check-standard.yaml
-      ## If they update their steps, we will also need to update ours.
-      - uses: actions/checkout@v2
+      - name: Checkout Repository
+        uses: actions/checkout@v7
 
-      - name: Install R package installers
+      ## Create the path that will be used for caching packages on Linux
+      - name: Create R_LIBS_USER on Linux
+        if: runner.os == 'Linux'
         run: |
-          install.packages('remotes')
+          R_LIBS_USER=/__w/_temp/Library
+          echo "R_LIBS_USER=$R_LIBS_USER" >> "$GITHUB_ENV"
+          mkdir -p $R_LIBS_USER
+
+      ## Use cached R packages. Caches are specific to the OS, the processor
+      ## type, the R and Bioconductor versions, and 'cache-version'. Each
+      ## successful run saves a new cache and later runs restore the latest one.
+      - name: Restore R package cache
+        if: "!contains(github.event.head_commit.message, '/nocache')"
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: ${{ matrix.config.os }}-${{ runner.arch }}-${{ matrix.config.r }}-${{ matrix.config.bioc }}-${{ env.cache-version }}-${{ github.run_id }}
+          restore-keys: ${{ matrix.config.os }}-${{ runner.arch }}-${{ matrix.config.r }}-${{ matrix.config.bioc }}-${{ env.cache-version }}-
+
+      ## The Bioconductor docker images do not always include remotes, so
+      ## install BiocManager without it
+      - name: Install BiocManager
+        run: |
           message(paste('****', Sys.time(), 'installing BiocManager ****'))
-          remotes::install_cran("BiocManager")
+          install.packages("BiocManager")
         shell: Rscript {0}
 
-      ## Find the corresponding R version based on the Bioconductor version
-      ## to use for the macOS and Windows checks by the next GHA job
-      - id: findrversion
-        name: Find Bioc and R versions
+      - name: Set BiocVersion
         run: |
-          ## Find what branch we are working on
-          if echo "$GITHUB_REF" | grep -q "RELEASE_"; then
-              biocversion="release"
-          else
-              biocversion="devel"
-          fi
-
-          ## Define the R and Bioconductor version numbers
-          biocversionnum=$(Rscript -e "info <- BiocManager:::.version_map_get_online('https://bioconductor.org/config.yaml'); res <- subset(info, BiocStatus == '${biocversion}')[, 'Bioc']; cat(as.character(res))")
-          rversion=$(Rscript -e "info <- BiocManager:::.version_map_get_online('https://bioconductor.org/config.yaml'); res <- subset(info, BiocStatus == '${biocversion}')[, 'R']; cat(as.character(res))")
-
-          ## Print the results
-          echo $biocversion
-          echo $biocversionnum
-          echo $rversion
-
-          ## Save the info for the next job
-          echo "::set-output name=rversion::${rversion}"
-          echo "::set-output name=biocversionnum::${biocversionnum}"
-        shell:
-          bash {0}
-
-      - name: Cache R packages
-        if: "!contains(github.event.head_commit.message, '/nocache')"
-        uses: actions/cache@v3
-        with:
-          path: /home/runner/work/_temp/Library
-          key: ${{ env.cache-version }}-${{ runner.os }}-biocdocker-biocbranch-${{ needs.define-docker-info.outputs.biocversion }}-r-${{ steps.findrversion.outputs.rversion }}-bioc-${{ steps.findrversion.outputs.biocversionnum }}-${{ hashFiles('documentation/*Rmd') }}
-          restore-keys: ${{ env.cache-version }}-${{ runner.os }}-biocdocker-biocbranch-${{ needs.define-docker-info.outputs.biocversion }}-r-${{ steps.findrversion.outputs.rversion }}-bioc-${{ steps.findrversion.outputs.biocversionnum }}-
+          BiocManager::install(version = "${{ matrix.config.bioc }}", ask = FALSE, force = TRUE)
+        shell: Rscript {0}
 
       - name: Install dependencies
         run: |
           ## For building the website & getting the R session info
           ## Edit as necessary with other packages in the future
-          BiocManager::install(c("bookdown", "sessioninfo", "ggplot2", "lubridate", "here", "dplyr", "plotly", "gt", "katex", "gargle", "googlesheets4", "glue"))
+          pkgs <- c("bookdown", "sessioninfo", "ggplot2", "lubridate", "here", "dplyr", "plotly", "gt", "katex", "gargle", "googlesheets4", "glue")
+          BiocManager::install(pkgs, ask = FALSE, update = TRUE)
+          ## Fail early if a package could not be installed
+          missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+          if (length(missing) > 0) {
+              stop("These R packages could not be installed: ", paste(missing, collapse = ", "))
+          }
         shell: Rscript {0}
 
       - name: Session info
@@ -204,15 +197,14 @@ jobs:
         shell: Rscript {0}
 
       - name: Install deploy dependencies
+        if: github.ref == format('refs/heads/{0}', env.deploy_branch) && github.event_name != 'pull_request'
         run: |
           apt-get update && apt-get -y install rsync
 
-      - name: Deploy 🚀
-        uses: JamesIves/github-pages-deploy-action@releases/v4
+      - name: Deploy website to GitHub pages 🚀
+        if: github.ref == format('refs/heads/{0}', env.deploy_branch) && github.event_name != 'pull_request'
+        uses: JamesIves/github-pages-deploy-action@v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: gh-pages # The branch the action should deploy to.
-          folder: website_files/_book # The folder the action should deploy.
-
-
-
+          clean: false
+          branch: gh-pages
+          folder: website_files/_book
