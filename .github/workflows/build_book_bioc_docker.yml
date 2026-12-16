@@ -23,10 +23,10 @@
 on:
   push:
     branches:
-      - master
+      - devel
   pull_request:
     branches:
-      - master
+      - devel
   ## Update the website every Wednesday with the latest logs
   schedule:
     - cron: "0 8 * * 3"   # https://pubs.opengroup.org/onlinepubs/9699919799/utilities/crontab.html#tag_20_25_07
@@ -62,7 +62,7 @@ env:
   ##    or a specific number like "3.20"
   ## With "bioc-release" you do not need to edit this file after a new
   ## Bioconductor release: the versions are detected on every run.
-  deploy_branch: 'master'
+  deploy_branch: 'devel'
   ## The website is only deployed from pushes, weekly runs, and manual runs on
   ## this branch, not from pull requests.
 
